@@ -1,0 +1,629 @@
+---
+title: "Incidence, recurrence, and persistence of nonsuicidal self-injury: main analysis"
+output: html_document
+---
+
+This script contains the main regression analyses and multiple-testing corrections.
+It assumes that the cleaned, multiply imputed follow-up dataset and factor-level
+objects are already available.
+Data preparation, local file paths and spreadsheet/table exports are excluded.
+The original model specifications and statistical calculations are retained.
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+## 1. Packages required 
+
+```{r packages-and-inputs}
+suppressPackageStartupMessages({
+  library(tidyverse)
+  library(survey)
+})
+options(survey.lonely.psu = "adjust")
+
+```
+
+## 2. Define predictors and model formulas
+
+Code object names retain their original numbering. Manuscript Tables 3, 4 and 5 correspond to `table3_models`, `table4_models` and `table5_models`, respectively. All models include COVID-19 period, assessment timing and country. Recurrence and persistence models also adjust for standardized age at first NSSI onset.
+
+```{r formulas}
+stopifnot(m_imp == 30, setequal(data_fu$`_IMPUTATION_`, seq_len(m_imp)),
+          all(is.finite(data_fu$followup1_norm_weight)),
+          all(data_fu$followup1_norm_weight >= 0),
+          identical(levels(data_fu$md_cat), c("0", "1", "2", "3+")))
+
+filter_inc <- quos(T0_LT_NSSI == 0, T0_NSSI_12M == 0)
+
+filter_rec <- quos(T0_LT_NSSI == 1, T0_NSSI_12M == 0)
+
+filter_per <- quos(T0_LT_NSSI == 1, T0_NSSI_12M == 1)
+
+course_specs <- list(
+  incidence = list(label = "Any incident NSSI", filter = filter_inc),
+  recurrence = list(label = "Any recurrent NSSI", filter = filter_rec),
+  persistence = list(label = "Any persistent NSSI", filter = filter_per)
+)
+
+course_order <- c("incidence", "recurrence", "persistence")
+
+controls <- paste("Year_cat_dicho + f_month12 + country")
+
+sociodemographic_vars <- c("female", "lgbtq", "f_ParEdu_college", "T0_Age_z")
+
+focal_coefficient_names <- c("female1", "lgbtq1", "f_ParEdu_college1", "T0_Age_z")
+
+onset_covariate <- "LT_NSSI_aoo_z"
+
+make_table3_formula <- function(course, predictor) {
+  additional_adjustment <- if (course %in% c("recurrence", "persistence")) {
+    paste("+", onset_covariate)
+  } else {
+    ""
+  }
+
+  as.formula(paste("T1_NSSI_12M ~", controls, "+", predictor, additional_adjustment))
+}
+
+make_table4_formula <- function(course) {
+  additional_adjustment <- if (course %in% c("recurrence", "persistence")) {
+    paste("+", onset_covariate)
+  } else {
+    ""
+  }
+
+  as.formula(
+    paste(
+      "T1_NSSI_12M ~",
+      controls,
+      "+",
+      paste(sociodemographic_vars, collapse = " + "),
+      additional_adjustment
+    )
+  )
+}
+
+make_table5_formula <- function(course) {
+  additional_adjustment <- if (course %in% c("recurrence", "persistence")) {
+    paste("+", onset_covariate)
+  } else {
+    ""
+  }
+
+  as.formula(
+    paste(
+      "T1_NSSI_12M ~",
+      controls,
+      "+",
+      paste(sociodemographic_vars, collapse = " + "),
+      "+ md_cat",
+      additional_adjustment
+    )
+  )
+}
+
+for (course in c("incidence", "recurrence", "persistence")) {
+  table4_terms <- attr(terms(make_table4_formula(course)), "term.labels")
+
+  table5_terms <- attr(terms(make_table5_formula(course)), "term.labels")
+
+  if (course == "incidence") {
+    if (onset_covariate %in% table4_terms | onset_covariate %in% table5_terms) {
+      stop("Incidence models must not include NSSI age of onset.")
+    }
+  } else {
+    if (!onset_covariate %in% table4_terms | !onset_covariate %in% table5_terms) {
+      stop("Recurrence and persistence models must include ", "standardized NSSI age of onset.")
+    }
+  }
+}
+```
+
+## 3. Fit a survey-weighted model within one imputation
+
+Models use a quasipoisson family with a log link, follow-up weights, university/school clusters (`strata`) and country strata. Warnings and failed fits are recorded.
+
+```{r fit-one-imputation}
+fit_one_imp <- function(dat, formula, imp_id){
+
+  warn_msgs <- character(0)
+
+  des <- svydesign(
+    ids = ~strata,
+    strata = ~country,
+    weights = ~followup1_norm_weight,
+    data = dat,
+    nest = TRUE
+  )
+
+  mod <- tryCatch(
+
+    withCallingHandlers(
+      svyglm(
+        formula = formula,
+        design = des,
+        family = quasipoisson(link = "log")
+      ),
+
+      warning = function(w){
+        warn_msgs <<- c(warn_msgs, conditionMessage(w))
+      }
+    ),
+
+    error = function(e) e
+  )
+
+  if (inherits(mod, "error")){
+    log_entry <- data.frame(
+      imputation = imp_id,
+      failed = TRUE,
+      n_warnings = length(warn_msgs) + 1,
+      messages = paste(c(conditionMessage(mod), warn_msgs), collapse = " | "),
+      stringsAsFactors = FALSE
+    )
+
+    return(list(
+      betas = NULL,
+      vcov_mod = NULL,
+      model = NULL,
+      log = log_entry
+    ))
+  }
+
+  log_entry <- data.frame(
+    imputation = imp_id,
+    failed = FALSE,
+    n_warnings = length(warn_msgs),
+    messages = paste(warn_msgs, collapse = " | "),
+    stringsAsFactors = FALSE
+  )
+
+  list(
+    betas = coef(mod),
+    vcov_mod = as.matrix(vcov(mod)),
+    model = mod,
+    log  = log_entry
+  )
+
+}
+```
+
+## 4. Pool estimates using Rubin's rules
+
+The original pooling implementation is retained, including Rubin's original degrees-of-freedom formula. The original NSSI analysis rounds pooled p-values to four decimal places before BH correction. Risk ratios and ordinary 95% confidence intervals are not multiplicity-adjusted.
+
+```{r pool-estimates}
+pool_rubin_rr <- function(fits){
+  m <- length(fits)
+
+  pnames <- names(fits[[1]]$betas)
+
+  align_one <- function(f){
+    b <- f$betas
+    v <- f$vcov_mod
+
+    if (!all(pnames %in% names(b))){
+      missing <- setdiff(pnames, names(b))
+      stop("Missing coefficients in an imputation: ", paste(missing, collapse = ", "))
+    }
+
+    if (!all(pnames %in% rownames(v)) || !all(pnames %in% colnames(v))) {
+      stop("vcv mismatch across imputations. check factor levels.")
+    }
+
+    list(
+      b = b[pnames],
+      v = v[pnames, pnames, drop = FALSE]
+    )
+  }
+
+  aligned <- lapply(fits, align_one)
+
+  B_mat <- do.call(rbind, lapply(aligned, `[[`, "b" ))
+
+  Q_bar <- colMeans(B_mat)
+
+  U_bar <- Reduce(`+`, lapply(aligned, `[[`, "v"))/ m
+
+  B <- stats::cov(B_mat)
+
+  T_total <- U_bar + (1 + 1/m) * B
+
+  Udiag <- diag(U_bar)
+
+  Bdiag <- diag(B)
+
+  riv <- (1 + 1 /m) * (Bdiag / Udiag)
+
+  riv[!is.finite(riv)] <- 0
+
+  df_old <- (m-1) * (1 + 1 / riv)^2
+
+  df_old[!is.finite(df_old)] <- 1e6
+
+  fmi <- riv / (1 + riv)
+
+  se_pooled <- sqrt(diag(T_total))
+
+  t_stat <- Q_bar / se_pooled
+
+  p_value <- 2 * stats::pt(-abs(t_stat), df = df_old)
+
+  results <- data.frame(
+    Predictor = pnames,
+    beta      = round(Q_bar, 4),
+    RR        = round(exp(Q_bar), 3),
+    CI_low    = round(exp(Q_bar - stats::qt(0.975, df = df_old) * se_pooled), 3),
+    CI_high   = round(exp(Q_bar + stats::qt(0.975, df = df_old) * se_pooled), 3),
+    SE_pooled = round(se_pooled, 4),
+    df_old    = round(df_old, 1),
+    p         = round(p_value, 4),
+    riv       = round(riv, 3),
+    fmi       = round(fmi, 3),
+    stringsAsFactors = FALSE
+  )
+  rownames(results) <- NULL
+
+  list(
+    results = results,
+    Q_bar = Q_bar,
+    T_total = T_total,
+    U_bar = U_bar,
+    B = B,
+    df_old = df_old,
+    riv = riv,
+    fmi = fmi
+  )
+}
+```
+
+## 5. Run each model across imputations
+
+Eligibility is evaluated within each completed imputation. Coefficients common to all imputations are pooled; dropped coefficients, warnings and failures are logged.
+
+```{r run-imputations}
+run_all_imps <- function(data_all, formula, filter_quos, label){
+  cat("\n================================\n")
+  cat(" ", label, "\n")
+  cat("==================================\n")
+
+    fits <- vector("list", m_imp)
+    fit_logs <- vector("list", m_imp)
+
+    for (i in 1:m_imp){
+     cat(" Imputation", i, "...")
+
+     dat_i <- data_all %>%
+      filter(`_IMPUTATION_` == i) %>%
+      filter(!!!filter_quos) %>%
+      mutate(
+        country = factor(country, levels = lev_country),
+        f_month12 = factor(f_month12, levels = lev_month),
+        strata = factor(strata, levels = lev_strata)
+      )
+
+    if (i == 1) cat( "N =", nrow(dat_i), "...")
+
+    fits[[i]] <- fit_one_imp(dat_i, formula, imp_id = i )
+
+    fit_logs[[i]] <- fits[[i]]$log
+    cat("done\n")
+    }
+    log_df <- bind_rows(fit_logs)
+
+  failed_fit <- vapply(fits, function(x) is.null(x$model), logical(1))
+  if (any(failed_fit)){
+    cat("\nFailed imputations detected:\n")
+    print(log_df %>% filter(failed), row.names = FALSE)
+    stop("At least one imputation failed completely.")
+  }
+
+  n_warn <- sum(log_df$n_warnings > 0, na.rm = TRUE)
+  cat("\nwarnings in", n_warn, "of", m_imp, "imputations. \n")
+  if(n_warn >0){
+    print(log_df %>% filter(n_warnings > 0), row.names= FALSE)
+  }
+
+  common_coefs <- Reduce(intersect, lapply(fits, function(x) names(x$betas)))
+
+  dropped <- setdiff(names(fits[[1]]$betas), common_coefs)
+  log_df$dropped_coefs <- paste(dropped, collapse = ", ")
+  log_df$n_dropped <- length(dropped)
+  if (length(dropped) > 0)
+    cat("\nDropped from pooling for", dropped, "\n")
+
+  fits_aligned <- lapply(fits, function(f){
+    f$betas <- f$betas[common_coefs]
+    f$vcov_mod <- f$vcov_mod[common_coefs, common_coefs, drop = FALSE]
+    f
+  })
+
+  finite_coef <- vapply(fits_aligned, function(x) all(is.finite(x$betas)), logical(1))
+  finite_vcov <- vapply(fits_aligned, function(x) all(is.finite(x$vcov_mod)), logical(1))
+
+  if(!all(finite_coef)) stop("non-finite beta detected")
+  if(!all(finite_vcov)) stop("non-finite VCV entries detected")
+
+  pooled <- pool_rubin_rr(fits_aligned)
+
+  cat("\nPooled results (df_old):\n")
+  print(pooled$results %>%
+          filter(!Predictor %in% c("(Intercept)") &
+                 !startsWith(Predictor, "country")),
+        row.names = FALSE)
+
+  list(
+     results = pooled$results %>%
+          filter(!Predictor %in% c("(Intercept)") &
+                 !startsWith(Predictor, "country")),
+     pooled = pooled,
+     fits = fits,
+     log = log_df
+  )
+
+}
+```
+
+## 6. Fit the main models
+
+Incidence includes students with no lifetime NSSI at baseline. Recurrence includes students with lifetime NSSI but none in the past year. Persistence includes students with past-year NSSI at baseline. The outcome is past-year NSSI at follow-up. Counts may vary across imputations.
+
+```{r fit-models}
+table3_models <- list()
+
+for (course in course_order) {
+  table3_models[[course]] <- list()
+
+  for (predictor in sociodemographic_vars) {
+    formula_current <- make_table3_formula(course, predictor)
+
+    table3_models[[course]][[predictor]] <- run_all_imps(
+      data_fu,
+      formula_current,
+      course_specs[[course]]$filter,
+      paste(toupper(course), "- TABLE 3 -", predictor)
+    )
+  }
+}
+
+table4_models <- map(course_order, function(course) {
+  run_all_imps(
+    data_fu,
+    make_table4_formula(course),
+    course_specs[[course]]$filter,
+    paste(toupper(course), "- TABLE 4")
+  )
+})
+
+names(table4_models) <- course_order
+
+table5_models <- map(course_order, function(course) {
+  run_all_imps(
+    data_fu,
+    make_table5_formula(course),
+    course_specs[[course]]$filter,
+    paste(toupper(course), "- TABLE 5")
+  )
+})
+
+names(table5_models) <- course_order
+```
+
+## 7. Extract model estimates and apply BH correction
+
+The four sociodemographic coefficients come from separate models in Table 3 and joint models in Tables 4 and 5. Table 5 also includes three disorder-count contrasts against zero disorders. BH correction is applied separately within each table and outcome, with 4, 4 and 7 tests for Tables 3, 4 and 5, respectively.
+
+```{r estimates-and-bh}
+coefficient_labels_table3 <- tibble(
+  Predictor = focal_coefficient_names,
+  row_order = 1:4,
+  Row = c("Female sex", "SGM status", "College-educated parents", "Age at baseline")
+)
+
+coefficient_labels_table4 <- tibble(
+  Predictor = c(focal_coefficient_names, "Year_cat_dichoCovid", "f_month121", "LT_NSSI_aoo_z"),
+  row_order = 1:7,
+  Row = c(
+    "Female sex",
+    "SGM status",
+    "College-educated parents",
+    "Age at baseline",
+    "COVID-era assessment: yes vs no",
+    "First three months: yes vs no",
+    "Age at first NSSI onset"
+  )
+)
+
+coefficient_labels_table5 <- bind_rows(
+  coefficient_labels_table4 %>%
+    filter(Predictor != "LT_NSSI_aoo_z"),
+  tibble(
+    Predictor = c("md_cat1", "md_cat2", "md_cat3+"),
+    row_order = 7:9,
+    Row = c("Number of MDs: 1 vs 0", "Number of MDs: 2 vs 0", "Number of MDs: 3+ vs 0")
+  ),
+  coefficient_labels_table4 %>%
+    filter(Predictor == "LT_NSSI_aoo_z") %>%
+    mutate(row_order = 10)
+)
+
+if (!identical(levels(data_fu$Year_cat_dicho), c("noCovid", "Covid"))) {
+  stop("Unexpected Year_cat_dicho levels.")
+}
+
+if (!identical(levels(data_fu$f_month12), c("0", "1"))) {
+  stop("f_month12 must be a binary factor with levels 0 and 1.")
+}
+
+extract_target_results <- function(
+    model_object,
+    coefficient_labels,
+    course,
+    allow_missing = character(0)
+) {
+  available_labels <- coefficient_labels %>%
+    filter(!Predictor %in% allow_missing)
+
+  extracted <- model_object$results %>%
+    inner_join(available_labels, by = "Predictor")
+
+  missing_coefficients <- setdiff(available_labels$Predictor, extracted$Predictor)
+
+  if (length(missing_coefficients) > 0) {
+    stop(
+      "Missing target coefficient(s) for ",
+      course,
+      ": ",
+      paste(missing_coefficients, collapse = ", ")
+    )
+  }
+
+  unexpected_coefficients <- setdiff(model_object$results$Predictor, available_labels$Predictor)
+
+  if (length(unexpected_coefficients) > 0) {
+    stop(
+      "Unexpected non-country coefficient(s) for ",
+      course,
+      ": ",
+      paste(unexpected_coefficients, collapse = ", ")
+    )
+  }
+
+  extracted %>%
+    mutate(course = course) %>%
+    arrange(row_order)
+}
+
+add_bh_to_focal_predictors <- function(results, additional_bh_predictors = character(0)) {
+  bh_predictors <- c(focal_coefficient_names, additional_bh_predictors)
+
+  results %>%
+    group_by(course) %>%
+    mutate(
+      p_adj = {
+        focal_index <- Predictor %in% bh_predictors
+
+        if (sum(focal_index) != length(bh_predictors)) {
+          stop("BH correction did not find all intended predictors ", "within each outcome.")
+        }
+
+        adjusted_values <- rep(NA_real_, n())
+
+        adjusted_values[focal_index] <- p.adjust(p[focal_index], method = "BH")
+
+        adjusted_values
+      }
+    ) %>%
+    ungroup()
+}
+
+table3_long <- map_dfr(course_order, function(course) {
+  map_dfr(sociodemographic_vars, function(predictor) {
+    target_row <- coefficient_labels_table3 %>%
+      filter(
+        Predictor == case_when(
+          predictor == "female" ~ "female1",
+          predictor == "lgbtq" ~ "lgbtq1",
+          predictor == "f_ParEdu_college" ~ "f_ParEdu_college1",
+          predictor == "T0_Age_z" ~ "T0_Age_z"
+        )
+      )
+
+    extracted <- table3_models[[course]][[predictor]]$results %>%
+      inner_join(target_row, by = "Predictor")
+
+    if (nrow(extracted) != 1) {
+      stop(
+        "Table 3 did not return exactly one focal coefficient for ",
+        course,
+        " and ",
+        predictor,
+        "."
+      )
+    }
+
+    extracted %>%
+      mutate(course = course)
+  })
+}) %>%
+  add_bh_to_focal_predictors()
+
+table4_long <- map_dfr(course_order, function(course) {
+  extract_target_results(
+    table4_models[[course]],
+    coefficient_labels_table4,
+    course,
+    allow_missing = if (course == "incidence") {
+      "LT_NSSI_aoo_z"
+    } else {
+      character(0)
+    }
+  )
+}) %>%
+  add_bh_to_focal_predictors()
+
+table5_long <- map_dfr(course_order, function(course) {
+  extract_target_results(
+    table5_models[[course]],
+    coefficient_labels_table5,
+    course,
+    allow_missing = if (course == "incidence") {
+      "LT_NSSI_aoo_z"
+    } else {
+      character(0)
+    }
+  )
+}) %>%
+  add_bh_to_focal_predictors(additional_bh_predictors = c("md_cat1", "md_cat2", "md_cat3+"))
+
+for (result_object in list(table3_long, table4_long, table5_long)) {
+  stopifnot(identical(sort(unique(result_object$course)), sort(course_order)))
+}
+
+for (result_object in list(table3_long, table4_long)) {
+  focal_rows <- result_object$Predictor %in% focal_coefficient_names
+
+  stopifnot(
+    !any(is.na(result_object$p_adj[focal_rows])),
+    all(is.na(result_object$p_adj[!focal_rows]))
+  )
+}
+
+table5_bh_names <- c(focal_coefficient_names, "md_cat1", "md_cat2", "md_cat3+")
+
+table5_bh_rows <- table5_long$Predictor %in% table5_bh_names
+
+stopifnot(
+  !any(is.na(table5_long$p_adj[table5_bh_rows])),
+  all(is.na(table5_long$p_adj[!table5_bh_rows]))
+)
+
+for (result_object in list(table4_long, table5_long)) {
+  onset_by_course <- result_object %>%
+    group_by(course) %>%
+    summarise(onset_present = any(Predictor == "LT_NSSI_aoo_z"), .groups = "drop")
+
+  stopifnot(
+    !onset_by_course$onset_present[onset_by_course$course == "incidence"],
+    onset_by_course$onset_present[onset_by_course$course == "recurrence"],
+    onset_by_course$onset_present[onset_by_course$course == "persistence"]
+  )
+}
+
+if (levels(data_fu$md_cat)[1] != "0") {
+  stop("The Table 5 md_cat reference group is not zero disorders.")
+}
+```
+
+## Results
+
+Results remain in the R session. The objects below contain the focal coefficients,
+ordinary confidence intervals, raw p-values and BH-adjusted p-values for the three
+NSSI outcomes. No files are written by this script.
+
+```{r inspect-bh-results}
+table3_long
+table4_long
+table5_long
+```
